@@ -1,36 +1,17 @@
-// Package corncrake is the top-level entry point for the Corncrake SDK.
+// Package corncrake maps, checks, formats and submits statutory returns.
 //
-// It re-exports the most commonly used types and functions so that
-// library users only need one import in simple cases:
+//	import (
+//	    corncrake "github.com/CathalByrneGit/corncrake-sdk"
+//	    _ "github.com/CathalByrneGit/corncrake-sdk/tenants/all"
+//	)
 //
-//	import "github.com/CathalByrneGit/corncrake-sdk"
-//	import _ "github.com/CathalByrneGit/corncrake-sdk/tenants/cso" // register CSO tenant
-//
-// # Typical workflow
-//
-//	// 1. Auto-map columns from a CSV file
-//	plan, err := ehecs.AutoMap(csvReader, "cso-ehecs")
-//
-//	// 2. (Optional) override specific mappings
-//	ehecs.ApplyOverrides(plan, map[string]string{
-//	    "GrossEarnings": "total_gross_pay",
-//	})
-//
-//	// 3. Read the full submission
-//	sub, err := ehecs.ReadSubmission(csvReader, plan, meta,
-//	    "CSO123456", 2026, 1, "ORIGINAL")
-//
-//	// 4. Validate
-//	result, err := ehecs.Validate(sub)
-//	if !result.OK() { /* handle errors */ }
-//
-//	// 5a. Submit via API
-//	c, _ := ehecs.NewClient("cso-ehecs", "MyPayroll", "1.0")
-//	res, err := c.Submit(ctx, sub, token)
-//
-//	// 5b. Or export to XML
-//	xml, err := ehecs.Format(sub)
-package ehecs
+//	plan, err := corncrake.AutoMap(file, "cso-ehecs")       // headings → fields
+//	src, err := corncrake.ReadSubmission(file, plan, target) // rows
+//	ret, result, err := corncrake.Prepare(src)               // check, add up, check again
+//	out, err := corncrake.Format(ret)                        // agency file, or:
+//	c, err := corncrake.NewClient("cso-ehecs", "MyPayroll", "1.0", client.WithBaseURL(url))
+//	receipt, err := c.Submit(ctx, ret, token)
+package corncrake
 
 import (
 	"io"
@@ -42,48 +23,36 @@ import (
 	"github.com/CathalByrneGit/corncrake-sdk/validator"
 )
 
-// ── Mapper ────────────────────────────────────────────────────────────────────
-
-// AutoMap reads the header row of a CSV and auto-assigns columns to fields.
+// AutoMap proposes a mapping from a file's headings. The file may be CSV, TSV or .xlsx.
 func AutoMap(r io.Reader, tenantID string) (*mapper.MappingPlan, error) {
 	return mapper.AutoMap(r, tenantID)
 }
 
-// ApplyOverrides merges explicit column→field overrides into a mapping plan.
-func ApplyOverrides(plan *mapper.MappingPlan, overrides map[string]string) {
-	mapper.ApplyOverrides(plan, overrides)
+// ApplyOverrides sets explicit field → column choices.
+func ApplyOverrides(p *mapper.MappingPlan, overrides map[string]string) error {
+	return mapper.ApplyOverrides(p, overrides)
 }
 
-// ReadSubmission reads data rows and applies the mapping plan to produce a Submission.
-func ReadSubmission(r io.Reader, plan *mapper.MappingPlan, meta tenant.SubmissionMeta,
-	holdingNumber string, taxYear, quarter int, returnType string) (*tenant.Submission, error) {
-	return mapper.ReadSubmission(r, plan, meta, holdingNumber, taxYear, quarter, returnType)
+// ReadSubmission reads the file's rows using a mapping.
+func ReadSubmission(r io.Reader, p *mapper.MappingPlan, t mapper.Target) (*tenant.Submission, error) {
+	return mapper.ReadSubmission(r, p, t)
 }
 
-// ── Validator ─────────────────────────────────────────────────────────────────
-
-// Validate runs schema and logic checks for the submission's tenant.
-func Validate(s *tenant.Submission) (tenant.ValidationResult, error) {
-	return validator.Validate(s)
+// Prepare checks the rows and turns them into the return to be filed.
+func Prepare(s *tenant.Submission) (*tenant.Submission, tenant.ValidationResult, error) {
+	return validator.Prepare(s)
 }
 
-// ── Formatter ─────────────────────────────────────────────────────────────────
+// Validate checks a prepared return.
+func Validate(s *tenant.Submission) (tenant.ValidationResult, error) { return validator.Return(s) }
 
-// Format serialises a submission to the tenant's wire format.
-func Format(s *tenant.Submission) ([]byte, error) {
-	return formatter.Format(s)
+// Format writes a prepared return in the agency's file format.
+func Format(s *tenant.Submission) ([]byte, error) { return formatter.Format(s) }
+
+// NewClient creates a client for a Corncrake server.
+func NewClient(tenantID, softwareUsed, softwareVersion string, opts ...client.Option) (*client.Client, error) {
+	return client.New(tenantID, softwareUsed, softwareVersion, opts...)
 }
 
-// ── Client ────────────────────────────────────────────────────────────────────
-
-// NewClient creates a REST client for the given tenant.
-func NewClient(tenantID, softwareUsed, softwareVer string, opts ...client.Option) (*client.Client, error) {
-	return client.New(tenantID, softwareUsed, softwareVer, opts...)
-}
-
-// ── Tenant registry passthrough ───────────────────────────────────────────────
-
-// ListTenants returns the IDs of all registered tenants.
-func ListTenants() []string {
-	return tenant.List()
-}
+// ListTenants returns the registered tenant IDs.
+func ListTenants() []string { return tenant.List() }

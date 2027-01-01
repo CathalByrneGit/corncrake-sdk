@@ -1,197 +1,104 @@
 # corncrake-sdk
 
-[![CI](https://github.com/CathalByrneGit/corncrake-sdk/actions/workflows/ci.yml/badge.svg)](https://github.com/CathalByrneGit/corncrake-sdk/actions)
-[![Go Reference](https://pkg.go.dev/badge/github.com/CathalByrneGit/corncrake-sdk.svg)](https://pkg.go.dev/github.com/CathalByrneGit/corncrake-sdk)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+A Go library that turns a payroll or expenses export into a statutory return: it
+maps the columns, checks the rows, works out the figures, writes the agency's
+file, and can send the return to a [Corncrake](https://github.com/CathalByrneGit/corncrake) server.
 
-A Go library for mapping, validating, formatting, and submitting statutory survey returns to national statistical institutes.
+> Independent open-source project. Not affiliated with or endorsed by the CSO,
+> Revenue or any government department. Check the output against the agency's
+> own guidance before filing.
 
-Ships with a built-in tenant for the **CSO EHECS** survey. Add your own scheme by implementing two small interfaces — the mapper, validator, formatter, and REST client work unchanged for any registered tenant.
+## Tenants
 
-> Independent open-source project. Not affiliated with or endorsed by the CSO.
+A tenant is one reporting scheme. The same ID is used in code, mapping files,
+URLs and tokens.
 
-Part of the [Corncrake toolchain](#ecosystem).
+| ID | Return | Period | What is reported | File |
+|----|--------|--------|------------------|------|
+| `cso-ehecs` | CSO Earnings, Hours and Employment Costs Survey | `2026-Q1` | 135 totals, no individuals | XML, laid out as CSO's `EHECSTemplateV6.xml` |
+| `revenue-err` | Revenue Enhanced Reporting Requirements | `2026` | one line per payment | JSON for ROS file upload |
+| `ie-gender-pay-gap` | Ireland gender pay gap report | `2026` | percentages, no individuals | JSON report (not a portal file) |
 
----
+For schemes that report totals, rows are added up locally and dropped.
+`client.Submit` refuses a return that still contains rows, and so does the server.
 
-## What it does
-
-Takes a CSV or Excel payroll export from any source system — SAP, Workday, Oracle, a bespoke ERP, a spreadsheet — and handles:
-
-- **Column mapping** — Jaro-Winkler fuzzy matching of source headers to target fields, with manual override support
-- **Validation** — two-layer checks: schema (field formats, required fields) and logic (cross-field consistency rules)
-- **Formatting** — serialisation to the tenant's wire format (XML for EHECS)
-- **Submission** — REST client following Revenue PAYE Modernisation endpoint conventions
-
----
-
-## Tenant architecture
-
-A **tenant** is a configuration bundle describing one statistical reporting scheme. The CSO EHECS scheme ships built in. Adding a second tenant means implementing two interfaces and calling `tenant.Register()`.
-
-**Tenant-configurable:** API URL, field schema, column aliases, output format, file extension.
-
-**Hardcoded per tenant:** Validation logic — statutory rules belong in versioned Go code, not in a config file.
-
-```go
-// Add a new tenant by implementing two interfaces:
-
-type Validator interface {
-    ValidateSchema(s *Submission) []ValidationItem
-    ValidateLogic(s *Submission) (errors, warnings []ValidationItem)
-}
-
-type Formatter interface {
-    Format(s *Submission) ([]byte, error)
-    ContentType() string
-    FileExtension() string
-}
-
-// Register in init():
-func init() {
-    tenant.Register(&tenant.Config{
-        ID:          "my-survey",
-        Name:        "My Statistical Survey",
-        BaseURL:     "https://api.example.ie/survey/v1",
-        FieldSchema: myFields,
-        Validator:   &MySurveyValidator{},
-        Formatter:   &MySurveyFormatter{},
-    })
-}
-```
-
----
-
-## Install
+## Use
 
 ```bash
 go get github.com/CathalByrneGit/corncrake-sdk
-go get github.com/CathalByrneGit/corncrake-sdk/tenants/cso  # registers CSO EHECS tenant
 ```
-
----
-
-## Quick start
 
 ```go
 import (
     corncrake "github.com/CathalByrneGit/corncrake-sdk"
-    _         "github.com/CathalByrneGit/corncrake-sdk/tenants/cso"
+    "github.com/CathalByrneGit/corncrake-sdk/client"
+    "github.com/CathalByrneGit/corncrake-sdk/mapper"
+    "github.com/CathalByrneGit/corncrake-sdk/tenant"
+    _ "github.com/CathalByrneGit/corncrake-sdk/tenants/all"
 )
 
-// 1. Auto-map CSV headers to EHECS fields (Jaro-Winkler)
-plan, err := corncrake.AutoMap(csvReader, "cso-ehecs")
+plan, err := corncrake.AutoMap(bytes.NewReader(data), "cso-ehecs") // CSV, TSV or .xlsx
+err = corncrake.ApplyOverrides(plan, map[string]string{"BasicPay": "salary_q1"})
 
-// 2. Override low-confidence matches
-corncrake.ApplyOverrides(plan, map[string]string{
-    "GrossEarnings": "total_gross_pay",
-    "PPSN":          "pps_number",
+src, err := corncrake.ReadSubmission(bytes.NewReader(data), plan, mapper.Target{
+    HoldingNumber: "EN0038909", Period: tenant.Quarter(2026, 1),
 })
+src.Info = map[string]string{"CompanyName": "Example Ltd", "Contact": "A. Byrne"}
+src.Totals = map[string]float64{"VacMg": 2} // figures payroll does not hold
 
-// 3. Read rows into a Submission
-sub, err := corncrake.ReadSubmission(csvReader, plan,
-    tenant.SubmissionMeta{},
-    "CSO123456", 2026, 1, "ORIGINAL",
-)
+ret, result, err := corncrake.Prepare(src) // check rows, add up, check the return
+if !result.OK() { /* result.Errors() */ }
 
-// 4. Validate
-result, err := corncrake.Validate(sub)
-if !result.OK() { /* handle errors */ }
+file, err := corncrake.Format(ret) // the agency's file
 
-// 5a. Submit to the API
-c, _ := corncrake.NewClient("cso-ehecs", "MyPayroll", "1.0")
-res, err := c.Submit(ctx, sub, token)
-
-// 5b. Or export XML for manual upload / archiving
-xmlBytes, err := corncrake.Format(sub)
-
-// 5c. Retrieve a previous submission
-result, err := c.GetSubmission(ctx, "CSO123456", 2026, 1, "RUN-001", submissionID, token)
-xmlBytes, _ = corncrake.Format(result.Submission)
+c, err := corncrake.NewClient("cso-ehecs", "MyPayroll", "1.0",
+    client.WithBaseURL("https://returns.example.ie/corncrake/v1"))
+receipt, err := c.Submit(ctx, ret, token)
 ```
 
----
+## What to expect from the mapper
 
-## Packages
+- Columns are found by name, so order does not matter and extra columns are ignored.
+- One column feeds one field. Nothing is counted twice.
+- A heading with no convincing match is left unmapped.
+- A cell that cannot be read with certainty (`N/A`, `15.250,00`, `#REF!`) is an
+  error naming the line. It never becomes zero.
+- Dates may be `2026-01-31`, `31/01/2026` or Excel dates.
+- Messages name lines, never PPSNs or people.
 
-```
-corncrake-sdk/
-├── corncrake.go        Top-level facade — single import for common usage
-├── tenant/             Tenant interfaces + registry
-├── tenants/cso/        CSO EHECS v5 — validator, XML formatter, field schema
-├── mapper/             CSV reader + Jaro-Winkler column matching
-├── validator/          Delegates to tenant.Validator
-├── formatter/          Delegates to tenant.Formatter
-└── client/             REST client — Revenue-style URL pattern, Bearer JWT
-```
+## EHECS notes
 
----
+One row per employment for the quarter.
 
-## Validation rules (CSO EHECS tenant)
+- Start and leaving dates give the headcounts. Without them, put the headcounts in `Totals`.
+- SOC 2010 major groups 1–3 count as managers and professionals, 4, 6 and 7 as
+  clerical, sales and service, and 5, 8 and 9 as production and other manual.
+- Regular pay is basic pay, allowances and shift premiums. Bonuses are the irregular ones.
+- Apprentices have their own lines and are left out of the full-time and part-time figures.
+- Average apprentices and other persons are weighted by days employed, then rounded.
+- Figures with no data are reported as zero, with a warning that lists them.
 
-Source: *CSO Notes for Payroll Software Providers on EHECS Requirements v4.0*
+CSO's *Notes for Payroll Software Providers* (version 5.1) has not been checked
+line by line against this package. Do that, or ask CSO, before filing for real.
 
-**Schema (blocking):**
+## ERR notes
 
-| Field | Rule |
-|-------|------|
-| `PPSN` | 7 digits + 1–2 uppercase letters |
-| `occupationCode` | 1–9 (CSO SOC-2010) |
-| `employmentType` | `FULL_TIME` \| `PART_TIME` \| `TRAINEE` \| `APPRENTICE` \| `OTHER` |
+The output is the file for ROS upload. Sending to Revenue's web service directly
+needs a ROS certificate and signed requests, which this library does not do.
 
-**Logic (blocking):**
+## Gender pay gap notes
 
-| Check | Rule |
-|-------|------|
-| Overtime | `overtimePay > 0` requires `overtimeHours > 0` |
-| Earnings | `grossEarnings >= overtimePay` |
-| Hours cap | `basicHours` ≤ 2,184 per quarter |
+Follows S.I. 264/2022 as amended by S.I. 259/2024 and 212/2025. `WorkingHours` is
+yours to supply, worked out as Regulation 4 says. Groups under 10 get a warning,
+because the figure may reveal someone's pay.
 
-**Warnings (advisory):** Zero earnings · Zero PRSI for full-time employees.
+## Adding a tenant
 
----
-
-## Client options
-
-```go
-// PIT (testing) environment
-c, _ := corncrake.NewClient("cso-ehecs", "MyPayroll", "1.0",
-    client.WithBaseURL("https://api-pit.cso.ie/corncrake/v1"),
-)
-
-// Custom HTTP client
-c, _ := corncrake.NewClient("cso-ehecs", "MyPayroll", "1.0",
-    client.WithHTTPClient(&http.Client{Timeout: 60 * time.Second}),
-)
-```
-
----
-
-## Cryptography note
-
-No cryptographic operations in the SDK. Authentication is handled by the Bearer JWT passed to client methods, verified server-side by the Corncrake API.
-
----
-
-## Testing
-
-```bash
-go test ./...           # 12 tests
-go test -race ./...     # with race detector
-```
-
----
-
-## Ecosystem
-
-| Repo | Description |
-|------|-------------|
-| [`corncrake`](https://github.com/CathalByrneGit/corncrake) | REST API server |
-| [`corncrake-sdk`](https://github.com/CathalByrneGit/corncrake-sdk) | This library |
-| [`corncrake-cli`](https://github.com/CathalByrneGit/corncrake-cli) | CLI tool |
-
----
+Register a `tenant.Config` from `init()`. It holds the source fields, the rules,
+an optional `Prepare` step, the allowed totals and the file writer. The mapper,
+client, command line and server then work with it unchanged.
+`tenants/gpg` is a compact example.
 
 ## Licence
 
-MIT — Independent open-source project, not affiliated with the CSO.
+MIT

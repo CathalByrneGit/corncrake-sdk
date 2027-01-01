@@ -1,35 +1,22 @@
-// Package formatter serialises a Submission to the tenant's wire format.
+// Package formatter writes a prepared return in the agency's file format.
 package formatter
 
-import (
-	"fmt"
+import "github.com/CathalByrneGit/corncrake-sdk/tenant"
 
-	"github.com/CathalByrneGit/corncrake-sdk/tenant"
-)
-
-// Format serialises the submission using the tenant's Formatter.
+// Format writes the return. Validate it first.
 func Format(s *tenant.Submission) ([]byte, error) {
-	cfg := tenant.Get(s.TenantID)
-	if cfg == nil {
-		return nil, fmt.Errorf("unknown tenant %q", s.TenantID)
+	cfg, err := tenant.Find(s.TenantID)
+	if err != nil {
+		return nil, err
 	}
-	return cfg.Formatter.Format(s)
+	return cfg.Format(s)
 }
 
-// ContentType returns the MIME type for the tenant's output format.
-func ContentType(tenantID string) string {
-	cfg := tenant.Get(tenantID)
-	if cfg == nil {
-		return "application/octet-stream"
+// FileName is a suitable name for the exported file.
+func FileName(s *tenant.Submission) string {
+	ext := "bin"
+	if cfg := tenant.Get(s.TenantID); cfg != nil {
+		ext = cfg.FileExtension
 	}
-	return cfg.Formatter.ContentType()
-}
-
-// FileExtension returns the file extension for the tenant's output format.
-func FileExtension(tenantID string) string {
-	cfg := tenant.Get(tenantID)
-	if cfg == nil {
-		return "bin"
-	}
-	return cfg.Formatter.FileExtension()
+	return s.TenantID + "_" + s.Period.String() + "." + ext
 }

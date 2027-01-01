@@ -1,320 +1,204 @@
-// Package client provides the REST client for submitting to a tenant's API.
-//
-// The client reads the tenant's BaseURL from the registry but allows the
-// caller to override it — enabling use against PIT (staging) environments.
+// Package client sends prepared returns to a Corncrake API and reads them back.
 package client
 
 import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
+	"strings"
 	"time"
 
-	"github.com/google/uuid"
-
+	"github.com/CathalByrneGit/corncrake-sdk/internal/id"
 	"github.com/CathalByrneGit/corncrake-sdk/tenant"
+	"github.com/CathalByrneGit/corncrake-sdk/validator"
 )
 
-// Client submits EHECS returns to the REST API.
+// Client talks to one tenant on one Corncrake server.
 type Client struct {
-	tenantID     string
-	baseURL      string
-	softwareUsed string
-	softwareVer  string
-	httpClient   *http.Client
+	tenantID, baseURL, software, version string
+	http                                 *http.Client
 }
 
 // Option configures a Client.
 type Option func(*Client)
 
-// WithBaseURL overrides the tenant's default API base URL.
-// Use this to target PIT environments:
-//
-//	client.WithBaseURL("https://api-pit.cso.ie/ehecs/v1")
-func WithBaseURL(u string) Option {
-	return func(c *Client) { c.baseURL = u }
-}
+// WithBaseURL sets the server address, such as https://returns.example.ie/corncrake/v1.
+// It is required: Corncrake has no public server, and CSO and Revenue do not run one.
+func WithBaseURL(u string) Option { return func(c *Client) { c.baseURL = strings.TrimRight(u, "/") } }
 
 // WithHTTPClient replaces the default HTTP client.
-func WithHTTPClient(hc *http.Client) Option {
-	return func(c *Client) { c.httpClient = hc }
-}
+func WithHTTPClient(h *http.Client) Option { return func(c *Client) { c.http = h } }
 
-// New creates a Client for the given tenant.
-// softwareUsed and softwareVersion are required by the API (mirrors Revenue).
-func New(tenantID, softwareUsed, softwareVer string, opts ...Option) (*Client, error) {
-	cfg := tenant.Get(tenantID)
-	if cfg == nil {
-		return nil, fmt.Errorf("unknown tenant %q", tenantID)
+// New creates a client. Software name and version are sent with each request.
+func New(tenantID, softwareUsed, softwareVersion string, opts ...Option) (*Client, error) {
+	if _, err := tenant.Find(tenantID); err != nil {
+		return nil, err
 	}
-	c := &Client{
-		tenantID:     tenantID,
-		baseURL:      cfg.BaseURL,
-		softwareUsed: softwareUsed,
-		softwareVer:  softwareVer,
-		httpClient: &http.Client{
-			Timeout: 30 * time.Second,
-		},
-	}
+	c := &Client{tenantID: tenantID, software: softwareUsed, version: softwareVersion, http: &http.Client{Timeout: 30 * time.Second}}
 	for _, o := range opts {
 		o(c)
+	}
+	u, err := url.Parse(c.baseURL)
+	if err != nil || u.Host == "" {
+		return nil, errors.New("no API address: give the address of the Corncrake server you use")
+	}
+	// The token and the return must not cross a network in the clear.
+	switch host := u.Hostname(); {
+	case u.Scheme == "https":
+	case u.Scheme == "http" && (host == "localhost" || host == "127.0.0.1" || host == "::1"):
+	default:
+		return nil, fmt.Errorf("the API address must start with https:// (got %q)", c.baseURL)
 	}
 	return c, nil
 }
 
-// Submit serialises and POSTs a submission to the tenant API.
-// token is the Bearer JWT issued to the software provider.
-func (c *Client) Submit(ctx context.Context, s *tenant.Submission, token string) (*tenant.SubmitResult, error) {
-	cfg := tenant.Get(c.tenantID)
-	if cfg == nil {
-		return nil, fmt.Errorf("unknown tenant %q", c.tenantID)
-	}
-
-	body, err := cfg.Formatter.Format(s)
-	if err != nil {
-		return nil, fmt.Errorf("formatting submission: %w", err)
-	}
-
-	// Generate submission and run IDs (idempotency keys)
-	subID := uuid.New().String()
-	runRef := fmt.Sprintf("RUN-%d-Q%d-%s", s.TaxYear, s.Quarter, subID[:8])
-
-	endpoint := c.submissionURL(s, runRef, subID)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Content-Type", cfg.Formatter.ContentType())
-	req.Header.Set("Authorization", "Bearer "+token)
-
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("POST %s: %w", endpoint, err)
-	}
-	defer resp.Body.Close()
-	respBody, _ := io.ReadAll(resp.Body)
-
-	if resp.StatusCode == http.StatusCreated {
-		var envelope struct {
-			Data struct {
-				SubmissionID  string                  `json:"submissionId"`
-				RunReference  string                  `json:"runReference"`
-				Status        string                  `json:"status"`
-				EmployeeCount int                     `json:"employeeCount"`
-				Warnings      []tenant.ValidationItem `json:"warnings"`
-			} `json:"data"`
-		}
-		if err := json.Unmarshal(respBody, &envelope); err != nil {
-			return nil, fmt.Errorf("decoding response: %w", err)
-		}
-		return &tenant.SubmitResult{
-			SubmissionID:  envelope.Data.SubmissionID,
-			RunReference:  envelope.Data.RunReference,
-			Status:        envelope.Data.Status,
-			EmployeeCount: envelope.Data.EmployeeCount,
-			Warnings:      envelope.Data.Warnings,
-		}, nil
-	}
-
-	// Parse error body
-	var errEnv struct {
-		Errors []struct {
-			Code    string `json:"code"`
-			Message string `json:"message"`
-		} `json:"errors"`
-	}
-	_ = json.Unmarshal(respBody, &errEnv)
-	if len(errEnv.Errors) > 0 {
-		return nil, fmt.Errorf("API error %d: [%s] %s",
-			resp.StatusCode, errEnv.Errors[0].Code, errEnv.Errors[0].Message)
-	}
-	return nil, fmt.Errorf("API returned status %d: %s", resp.StatusCode, string(respBody))
+// Error is a refusal from the API.
+type Error struct {
+	Status int
+	Issues []tenant.Issue
 }
 
-// GetSubmission fetches a full submission record from the API and reconstructs
-// a tenant.Submission so it can be formatted to XML or inspected.
-//
-// Path: GET /submissions/{holdingNumber}/{taxYear}/{quarter}/{runRef}/{subId}
-func (c *Client) GetSubmission(ctx context.Context,
-	holdingNumber string, taxYear, quarter int,
-	runReference, submissionID, token string,
-) (*tenant.GetResult, error) {
-	q := url.Values{}
-	q.Set("softwareUsed", c.softwareUsed)
-	q.Set("softwareVersion", c.softwareVer)
-	endpoint := fmt.Sprintf("%s/submissions/%s/%d/%d/%s/%s?%s",
-		c.baseURL,
-		url.PathEscape(holdingNumber),
-		taxYear, quarter,
-		url.PathEscape(runReference),
-		url.PathEscape(submissionID),
-		q.Encode(),
-	)
+func (e *Error) Error() string {
+	parts := make([]string, len(e.Issues))
+	for i, x := range e.Issues {
+		parts[i] = fmt.Sprintf("[%s] %s", x.Code, x.Message)
+	}
+	return fmt.Sprintf("API error %d: %s", e.Status, strings.Join(parts, "; "))
+}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+// Receipt is the API's answer to a submission.
+type Receipt struct {
+	SubmissionID string         `json:"submissionId"`
+	RunReference string         `json:"runReference"`
+	Status       string         `json:"status"`
+	ReceivedAt   time.Time      `json:"receivedAt"`
+	ItemCount    int            `json:"itemCount"`
+	Duplicate    bool           `json:"duplicate"` // true if this exact return had already been received
+	Warnings     []tenant.Issue `json:"warnings"`
+}
+
+// Record is a stored return.
+type Record struct {
+	Receipt
+	TenantID        string             `json:"tenantId"`
+	HoldingNumber   string             `json:"holdingNumber"`
+	Period          tenant.Period      `json:"period"`
+	ReturnType      string             `json:"returnType"`
+	Amends          string             `json:"amends"`
+	SoftwareUsed    string             `json:"softwareUsed"`
+	SoftwareVersion string             `json:"softwareVersion"`
+	Submission      *tenant.Submission `json:"body"`
+}
+
+// AssignIDs fills in a submission ID and run reference if they are blank. The
+// submission ID makes a retry safe: keep it and send the same return again.
+func AssignIDs(s *tenant.Submission) {
+	if s.SubmissionID == "" {
+		s.SubmissionID = id.UUID()
+	}
+	if s.RunReference == "" {
+		s.RunReference = "RUN-" + s.Period.String() + "-" + s.SubmissionID[:min(8, len(s.SubmissionID))]
+	}
+}
+
+// Submit sends a prepared return (see validator.Prepare). It assigns IDs if
+// needed and refuses a return that does not pass validation.
+func (c *Client) Submit(ctx context.Context, s *tenant.Submission, token string) (*Receipt, error) {
+	if s.TenantID != c.tenantID {
+		return nil, fmt.Errorf("this return is for %s, not %s", s.TenantID, c.tenantID)
+	}
+	res, err := validator.Return(s)
 	if err != nil {
 		return nil, err
+	}
+	if !res.OK() {
+		e := res.Errors()
+		return nil, fmt.Errorf("the return is not valid (%d errors, first: %s)", len(e), e[0].Message)
+	}
+	AssignIDs(s)
+	body, err := json.Marshal(s)
+	if err != nil {
+		return nil, err
+	}
+	var out Receipt
+	return &out, c.do(ctx, http.MethodPost, token, body, &out, s.HoldingNumber, s.Period.String(), s.RunReference, s.SubmissionID)
+}
+
+// Get fetches one stored return.
+func (c *Client) Get(ctx context.Context, holding string, p tenant.Period, run, submissionID, token string) (*Record, error) {
+	var out Record
+	if err := c.do(ctx, http.MethodGet, token, nil, &out, holding, p.String(), run, submissionID); err != nil {
+		return nil, err
+	}
+	if s := out.Submission; s != nil {
+		s.SubmissionID, s.RunReference, s.SoftwareUsed, s.SoftwareVer = out.SubmissionID, out.RunReference, out.SoftwareUsed, out.SoftwareVersion
+	}
+	return &out, nil
+}
+
+// Summary is one entry in a submission's history.
+type Summary struct {
+	SubmissionID string    `json:"submissionId"`
+	RunReference string    `json:"runReference"`
+	ReturnType   string    `json:"returnType"`
+	Amends       string    `json:"amends"`
+	ReceivedAt   time.Time `json:"receivedAt"`
+	ItemCount    int       `json:"itemCount"`
+	Current      bool      `json:"current"` // nothing later amends it
+}
+
+// History lists an original return and everything that amends it, oldest first.
+func (c *Client) History(ctx context.Context, holding string, p tenant.Period, run, submissionID, token string) ([]Summary, error) {
+	var out []Summary
+	err := c.do(ctx, http.MethodGet, token, nil, &out, holding, p.String(), run, submissionID, "history")
+	return out, err
+}
+
+func (c *Client) do(ctx context.Context, method, token string, body []byte, out any, path ...string) error {
+	for i := range path {
+		path[i] = url.PathEscape(path[i])
+	}
+	endpoint := c.baseURL + "/" + c.tenantID + "/submissions/" + strings.Join(path, "/") + "?" +
+		url.Values{"softwareUsed": {c.software}, "softwareVersion": {c.version}}.Encode()
+	req, err := http.NewRequestWithContext(ctx, method, endpoint, bytes.NewReader(body))
+	if err != nil {
+		return err
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Accept", "application/json")
-
-	resp, err := c.httpClient.Do(req)
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	resp, err := c.http.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("GET %s: %w", endpoint, err)
+		return err
 	}
 	defer resp.Body.Close()
-	respBody, _ := io.ReadAll(resp.Body)
-
-	if resp.StatusCode != http.StatusOK {
-		var errEnv struct {
-			Errors []struct {
-				Code    string `json:"code"`
-				Message string `json:"message"`
-			} `json:"errors"`
-		}
-		_ = json.Unmarshal(respBody, &errEnv)
-		if len(errEnv.Errors) > 0 {
-			return nil, fmt.Errorf("API error %d: [%s] %s",
-				resp.StatusCode, errEnv.Errors[0].Code, errEnv.Errors[0].Message)
-		}
-		return nil, fmt.Errorf("API returned status %d", resp.StatusCode)
-	}
-
-	// Inline struct matching the API's SubmissionRecord JSON shape
-	var envelope struct {
-		Data struct {
-			SubmissionID    string                  `json:"submissionId"`
-			RunReference    string                  `json:"runReference"`
-			HoldingNumber   string                  `json:"holdingNumber"`
-			TaxYear         int                     `json:"taxYear"`
-			Quarter         int                     `json:"quarter"`
-			ReturnType      string                  `json:"returnType"`
-			Status          string                  `json:"status"`
-			ReceivedAt      string                  `json:"receivedAt"`
-			SoftwareUsed    string                  `json:"softwareUsed"`
-			SoftwareVersion string                  `json:"softwareVersion"`
-			EmployeeCount   int                     `json:"employeeCount"`
-			Warnings        []tenant.ValidationItem `json:"warnings"`
-			Employees       []struct {
-				PPSN           string  `json:"ppsn"`
-				EmploymentID   string  `json:"employmentId"`
-				OccupationCode int     `json:"occupationCode"`
-				EmploymentType string  `json:"employmentType"`
-				GrossEarnings  float64 `json:"grossEarnings"`
-				BasicPay       float64 `json:"basicPay"`
-				OvertimePay    float64 `json:"overtimePay"`
-				BasicHours     float64 `json:"basicHours"`
-				OvertimeHours  float64 `json:"overtimeHours"`
-				EmployerPRSI   float64 `json:"employerPRSI"`
-				Bonuses        float64 `json:"bonuses"`
-				Allowances     float64 `json:"allowances"`
-				ShiftPremiums  float64 `json:"shiftPremiums"`
-				OtherSubsidies float64 `json:"otherSubsidies"`
-			} `json:"employees"`
-		} `json:"data"`
-	}
-	if err := json.Unmarshal(respBody, &envelope); err != nil {
-		return nil, fmt.Errorf("decoding response: %w", err)
-	}
-	d := envelope.Data
-
-	// Reconstruct Submission for formatting
-	sub := &tenant.Submission{
-		TenantID:      c.tenantID,
-		HoldingNumber: d.HoldingNumber,
-		TaxYear:       d.TaxYear,
-		Quarter:       d.Quarter,
-		ReturnType:    d.ReturnType,
-	}
-	for _, e := range d.Employees {
-		sub.Employees = append(sub.Employees, tenant.EmployeeRecord{
-			PPSN:           e.PPSN,
-			EmploymentID:   e.EmploymentID,
-			OccupationCode: e.OccupationCode,
-			EmploymentType: e.EmploymentType,
-			GrossEarnings:  e.GrossEarnings,
-			BasicPay:       e.BasicPay,
-			OvertimePay:    e.OvertimePay,
-			BasicHours:     e.BasicHours,
-			OvertimeHours:  e.OvertimeHours,
-			EmployerPRSI:   e.EmployerPRSI,
-			Bonuses:        e.Bonuses,
-			Allowances:     e.Allowances,
-			ShiftPremiums:  e.ShiftPremiums,
-			OtherSubsidies: e.OtherSubsidies,
-		})
-	}
-
-	return &tenant.GetResult{
-		SubmissionID:    d.SubmissionID,
-		RunReference:    d.RunReference,
-		HoldingNumber:   d.HoldingNumber,
-		TaxYear:         d.TaxYear,
-		Quarter:         d.Quarter,
-		ReturnType:      d.ReturnType,
-		Status:          d.Status,
-		ReceivedAt:      d.ReceivedAt,
-		SoftwareUsed:    d.SoftwareUsed,
-		SoftwareVersion: d.SoftwareVersion,
-		EmployeeCount:   d.EmployeeCount,
-		Warnings:        d.Warnings,
-		Submission:      sub,
-	}, nil
-}
-
-// CheckStatus retrieves the current status of a submitted record.
-func (c *Client) CheckStatus(ctx context.Context, submissionID, token string) (*tenant.StatusResult, error) {
-	u := c.baseURL + "/submissions/status/" + url.PathEscape(submissionID)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	b, err := io.ReadAll(io.LimitReader(resp.Body, 200<<20))
 	if err != nil {
-		return nil, err
+		return fmt.Errorf("reading the API's answer: %w", err)
 	}
-	req.Header.Set("Authorization", "Bearer "+token)
-
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		return nil, err
+	var env struct {
+		Data   json.RawMessage `json:"data"`
+		Errors []tenant.Issue  `json:"errors"`
 	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("API returned status %d", resp.StatusCode)
+	jsonErr := json.Unmarshal(b, &env)
+	if resp.StatusCode >= 300 {
+		if len(env.Errors) == 0 {
+			env.Errors = []tenant.Issue{{Code: "HTTP", Message: "the server did not explain why"}}
+		}
+		return &Error{resp.StatusCode, env.Errors}
 	}
-
-	var envelope struct {
-		Data struct {
-			SubmissionID  string `json:"submissionId"`
-			Status        string `json:"status"`
-			EmployeeCount int    `json:"employeeCount"`
-		} `json:"data"`
+	if jsonErr == nil {
+		jsonErr = json.Unmarshal(env.Data, out)
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&envelope); err != nil {
-		return nil, fmt.Errorf("decoding status response: %w", err)
+	if jsonErr != nil {
+		return fmt.Errorf("the API's answer could not be read: %w", jsonErr)
 	}
-	return &tenant.StatusResult{
-		SubmissionID:  envelope.Data.SubmissionID,
-		Status:        envelope.Data.Status,
-		EmployeeCount: envelope.Data.EmployeeCount,
-	}, nil
-}
-
-// submissionURL builds the path following the Revenue-style URL pattern:
-// /submissions/{holdingNumber}/{taxYear}/{quarter}/{runRef}/{subId}
-func (c *Client) submissionURL(s *tenant.Submission, runRef, subID string) string {
-	q := url.Values{}
-	q.Set("softwareUsed", c.softwareUsed)
-	q.Set("softwareVersion", c.softwareVer)
-	return fmt.Sprintf("%s/submissions/%s/%d/%d/%s/%s?%s",
-		c.baseURL,
-		url.PathEscape(s.HoldingNumber),
-		s.TaxYear,
-		s.Quarter,
-		url.PathEscape(runRef),
-		url.PathEscape(subID),
-		q.Encode(),
-	)
+	return nil
 }
